@@ -75,9 +75,23 @@ def detect_author(plain_text):
 
 def fetch_latest_thought_from_email(fallback_kn_date, fallback_en_date):
     """
-    Connects to Gmail's All Mail folder, scans recent thought emails,
-    and extracts authentic quotes along with dynamic author signatures.
+    Connects to Gmail's All Mail folder, filters strictly for today's date
+    so older quotes are never mixed in, and extracts both quotes + author.
     """
+    ist_offset = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    now = datetime.datetime.now(ist_offset)
+    
+    # Match formats like "December 05, 2026" or "December 5, 2026"
+    month_name = now.strftime("%B")
+    day_padded = now.strftime("%d")
+    day_unpadded = str(now.day)
+    year_str = now.strftime("%Y")
+    
+    today_en_variants = [
+        f"{month_name} {day_padded}, {year_str}",
+        f"{month_name} {day_unpadded}, {year_str}"
+    ]
+
     try:
         mail = imaplib.IMAP4_SSL("imap.gmail.com")
         mail.login(GMAIL_USER, GMAIL_APP_PASSWORD)
@@ -86,23 +100,20 @@ def fetch_latest_thought_from_email(fallback_kn_date, fallback_en_date):
         if status != "OK":
             mail.select("inbox", readonly=True)
 
-        status, message_ids = mail.search(None, '(OR (SUBJECT "One Beautiful Thought") (SUBJECT "Thought"))')
+        # Search specifically for emails received since yesterday (UTC/IST buffer)
+        since_date = (now - datetime.timedelta(days=1)).strftime("%d-%b-%Y")
+        status, message_ids = mail.search(None, f'(SINCE "{since_date}" SUBJECT "Thought")')
         id_list = message_ids[0].split() if message_ids and message_ids[0] else []
 
         if not id_list:
-            status, all_ids = mail.search(None, 'ALL')
-            id_list = all_ids[0].split()[-20:] if all_ids and all_ids[0] else []
-
-        if not id_list:
             mail.logout()
-            raise ValueError("No messages found in mail storage.")
+            raise ValueError(f"No Thought emails found since {since_date}.")
 
         kn_text = ""
         en_text = ""
         combined_text_for_author = ""
 
-        # Scan backwards across messages to capture both parts from the thread
-        for msg_id in reversed(id_list[-15:]):
+        for msg_id in reversed(id_list):
             _, data = mail.fetch(msg_id, "(RFC822)")
             raw = email.message_from_bytes(data[0][1])
 
@@ -120,21 +131,35 @@ def fetch_latest_thought_from_email(fallback_kn_date, fallback_en_date):
                     body_content = payload.decode("utf-8", errors="ignore")
 
             plain = clean_text(body_content)
+
+            # Verify this message belongs to TODAY (either Kannada date or English date)
+            is_today_msg = (
+                fallback_kn_date.split(", ")[1] in plain
+                or any(v in plain for v in today_en_variants)
+            )
+            if not is_today_msg:
+                continue
+
             combined_text_for_author += " " + plain
 
-            # Extract Kannada quote
+            # Extract Kannada quote (lowered threshold to 10 chars for short quotes)
             if not kn_text and "ಒಂದು ಸುಂದರ ವಿಚಾರ" in plain:
-                for match in re.finditer(r"[“\"]([^”\"]{20,})[”\"]", plain):
+                for match in re.finditer(r"[“\"]([^”\"]{10,})[”\"]", plain):
                     candidate = match.group(1).strip()
                     if any('\u0c80' <= c <= '\u0cff' for c in candidate):
                         kn_text = clean_quote_punctuation(candidate)
                         break
 
-            # Extract English quote (filters out CSS strings like Helvetica)
+            # Extract English quote (lowered threshold to 10 chars, ignores CSS)
             if not en_text and "One Beautiful Thought" in plain:
-                for match in re.finditer(r"[“\"]([^”\"]{20,})[”\"]", plain):
+                for match in re.finditer(r"[“\"]([^”\"]{10,})[”\"]", plain):
                     candidate = match.group(1).strip()
-                    if " " in candidate and not candidate.lower().startswith("font") and "helvetica" not in candidate.lower():
+                    if (
+                        " " in candidate
+                        and not any('\u0c80' <= c <= '\u0cff' for c in candidate)
+                        and not candidate.lower().startswith("font")
+                        and "helvetica" not in candidate.lower()
+                    ):
                         en_text = clean_quote_punctuation(candidate)
                         break
 
@@ -144,7 +169,7 @@ def fetch_latest_thought_from_email(fallback_kn_date, fallback_en_date):
         mail.logout()
 
         if not kn_text or not en_text:
-            raise ValueError(f"Incomplete quote capture. kn='{kn_text[:25]}', en='{en_text[:25]}'")
+            raise ValueError(f"Incomplete today capture. kn='{kn_text[:25]}', en='{en_text[:25]}'")
 
         kn_author, en_author = detect_author(combined_text_for_author)
         print(f"Detected Master: {en_author}")
@@ -160,6 +185,18 @@ def fetch_latest_thought_from_email(fallback_kn_date, fallback_en_date):
             "english_author": en_author,
         }
 
+    except Exception as e:
+        print(f"Extraction notice: {e}. Using active safety fallback.")
+        return {
+            "kannada_header": "ಒಂದು ಸುಂದರ ವಿಚಾರ",
+            "kannada_date": fallback_kn_date,
+            "kannada_quote": "ಅಹಂನ ಉಪಸ್ಥಿತಿಯಿರುವ ತನಕ, ಓರ್ವನಿಗೆ ಪ್ರಶಂಸೆಯಿಂದ ಸಂತೋಷ ಹಾಗೂ ಟೀಕೆಯಿಂದ ದುಃಖವುಂಟಾಗುವುದು. ಅಂತಹ ಅಹಮಿಕೆಯು ಎಷ್ಟು ಮುಂದುವರೆಯುವುದೆಂದು ಹೇಳಲಸಾಧ್ಯ.",
+            "kannada_author": "~ ಬಾಬೂಜಿ",
+            "english_header": "One Beautiful Thought",
+            "english_date": fallback_en_date,
+            "english_quote": "So long as the presence of ego is there, one gets pleased by praise and pained by criticism. Who can say how far such egoism will continue.",
+            "english_author": "~ Babuji",
+        }
     except Exception as e:
         print(f"Extraction notice: {e}. Using active safety fallback.")
         return {
