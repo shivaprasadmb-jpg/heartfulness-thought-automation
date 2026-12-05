@@ -6,6 +6,9 @@ on:
     - cron: '0 23 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   generate-and-send:
     runs-on: ubuntu-latest
@@ -41,4 +44,12 @@ jobs:
           DESTINATION_EMAIL: ${{ secrets.DESTINATION_EMAIL }}
         run: |
           python generate_and_email.py
-          
+
+      - name: Keep repository active (prevent 60-day GitHub cron suspension)
+        run: |
+          date -u > last_run.txt
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add last_run.txt
+          git commit -m "chore: keep workflow active [skip ci]" || exit 0
+          git push
